@@ -8,6 +8,7 @@ GPL-3.0, like inkVI and victory-fork.
 
 **Work in progress.** This is an early release: the picture, the camera and cutscenes are right at 32:9 on one machine;
 the loading screen and intro are not yet, and nothing here has been run on Windows or at 21:9. Reports are welcome.
+Everything here is made and checked on the **Series X profile**; the Series S profile is untested with these patches.
 
 Status: **runs in game.** Checked by octo on 2026-11-27 on an RTX 5090, Linux (Proton), Series X profile, 5120x1440:
 prison cell about 6 fps (4.6-9 over 90 s), open water in the boat 8.9 fps, cutscenes 6.8-15 fps (default render scale; single
@@ -209,6 +210,8 @@ without bars.
   GPL-3.0): the output path and the render-scale site that this kit's patch 0003 is ported from.
 - [fxceless/victory-fork](https://github.com/fxceless/victory-fork) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory):
   the base, through inkVI.
+- ThomasHFWright ([LinVxtory](https://github.com/ThomasHFWright/LinVxtory)): the opt-in ray-tracing preview on Linux.
+  It is not part of this kit; our ray-traced comparison pictures at 32:9 were taken with it under these patches.
 
 ## What this kit ships, and what it does not
 
