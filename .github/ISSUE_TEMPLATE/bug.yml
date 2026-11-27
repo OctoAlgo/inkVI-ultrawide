@@ -1,0 +1,95 @@
+name: Ultrawide problem
+description: Something looks or behaves wrong with the ultrawide fix (Windows or Linux)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! Windows and Linux reports are both welcome: `victory.exe` is the same Windows program on both.
+        Please don't attach game files, saves or anything from the game's install.
+  - type: dropdown
+    id: os
+    attributes:
+      label: System
+      options: [Windows 11, Windows 10, Linux (Proton / Wine), Other]
+    validations: {required: true}
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver version
+      placeholder: e.g. RTX 4080, driver 581.xx / Radeon RX 7900 XTX, Adrenalin 25.x
+    validations: {required: true}
+  - type: input
+    id: monitor
+    attributes:
+      label: Monitor resolution, refresh rate and number of monitors
+      placeholder: e.g. 5120x1440 at 240 Hz, one monitor (plus a 1080p one on the side)
+    validations: {required: true}
+  - type: input
+    id: build
+    attributes:
+      label: Which build
+      description: The inkVI-ultrawide version or commit, and what it was built on (inkVI version, fork commit or your own tree)
+      placeholder: e.g. inkVI-ultrawide <release or commit> on inkVI v0.2.1
+    validations: {required: true}
+  - type: textarea
+    id: settings
+    attributes:
+      label: Switches you set
+      description: |
+        Every VICTORY_* variable you used, and the console profile (Series X or S). The kit's own: VICTORY_DISPLAY_MODE, VICTORY_OUTPUT, VICTORY_ASPECT, VICTORY_FOV_SNAP, VICTORY_BORDERLESS, VICTORY_RENDER_SCALE, VICTORY_GFX_POOL_MB, VICTORY_RT_PAGES_MB, VICTORY_CUTSCENE_BARS (0 or letterbox).
+      placeholder: |
+        VICTORY_DISPLAY_MODE=5120x1440
+        VICTORY_OUTPUT=5120x1440
+        VICTORY_ASPECT=auto
+        VICTORY_BORDERLESS=1
+        VICTORY_CUTSCENE_BARS=0
+      render: shell
+    validations: {required: true}
+  - type: dropdown
+    id: scale
+    attributes:
+      label: Render scale
+      description: VICTORY_RENDER_SCALE (1.0 needs VICTORY_GFX_POOL_MB and VICTORY_RT_PAGES_MB, Series X profile only)
+      options:
+        - Not set (the title's 2/3)
+        - 1.0 with VICTORY_GFX_POOL_MB and VICTORY_RT_PAGES_MB
+        - Another value (say which under "Switches you set")
+    validations: {required: true}
+  - type: dropdown
+    id: bars
+    attributes:
+      label: Cutscene bars
+      options:
+        - Not set (the title's bars)
+        - VICTORY_CUTSCENE_BARS=0 (no bars)
+        - VICTORY_CUTSCENE_BARS=letterbox (top and bottom only)
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: Where in the game (loading screen, intro video, a cutscene, gameplay; which mission or place) and whether it happens every time
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes:
+      label: The window and resolution lines from the log
+      description: |
+        If you saved the output to a file (e.g. `victory.exe run ... > your-log.txt 2>&1`), these commands find them: the lines containing `resolution:` (each output, render-scale and pool change, and `the title ran out of memory` if it stopped), `hook` (`hook applied` / `hook skipped` / `wide-screen hook...` for the camera and the cutscene bars), `title window`, `display mode reported` and `presenting to a window`.
+        On Windows: `findstr /C:"resolution:" /C:"hook" /C:"title window" /C:"display mode reported" /C:"presenting to a window" your-log.txt`
+        On Linux: `grep -E "resolution:|hook|title window|display mode reported|presenting to a window" your-log.txt`
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots
+      description: A screenshot of the problem, and if you can the same spot without the fix (16:9) to compare. Hide the corner box with F1.
+  - type: checkboxes
+    id: retry
+    attributes:
+      label: Checks
+      options:
+        - label: It also happens on a fresh start of the game (not only after alt-tab or changing settings)
+        - label: Without the ultrawide switches the same spot looks fine

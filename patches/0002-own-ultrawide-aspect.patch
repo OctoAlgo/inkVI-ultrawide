@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Octo <180629317+OctoAlgo@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:16:55 +0100
+Subject: [PATCH 2/5] VICTORY_ASPECT=auto: the camera takes the screen's aspect
+ (Hor+ on 32:9 / 21:9); VICTORY_FOV_SNAP=0
+
+The title's aspect function returns a constant (16:9 when W/H > 1.5, else
+4:3), so a 32:9 display mode gives a 16:9 picture stretched to twice its
+width. VICTORY_ASPECT=auto retargets one jump (75 0a -> 75 12) so a wide
+screen returns the W/H the title's own test leaves in xmm0; narrow screens
+and an unset size still get 4:3. The vertical field of view stays, the
+sides widen. VICTORY_FOV_SNAP=0 (75 15 -> eb 15) skips the camera's
+field-of-view snap for shapes that are not a multiple of 16:9 (21:9);
+32:9 snaps to 16:9 (x1) and does not need it. Both off by default
+(VICTORY_ASPECT unset or 16:9 = the title's own behaviour).
+
+The sites are found at load time by byte pattern over .text (aspect.rs,
+portable): generic instruction encodings with the addresses as wildcards,
+anchored by the callee's shape and the constants loaded (4/3, 16/9, 1.5).
+A site is changed only on a known title build (BLAKE3 prefix
+b99f876b74d4a77f), when its pattern finds it exactly once, at the RVA
+recorded for that build, holding the expected bytes, and only in the
+title's exe (not its DLLs). Every change made is logged with its RVA and
+bytes; anything else logs why nothing was changed.
+dxgi.rs: a note that wide display modes pass as they are.
+
+Tests: cargo test -p victory-loader --lib aspect (Windows target);
+VICTORY_TEST_TITLE=<the title's exe> also checks each site is found
+exactly once in the real title (read only).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Kit-Source: own (ultrawide)
+Kit-Licence: GPL-3.0
+---
+ crates/victory-gpu/src/dxgi.rs       |   6 +
+ crates/victory-loader/src/aspect.rs  | 378 +++++++++++++++++++++++++++
+ crates/victory-loader/src/hooks.rs   |  57 +++-
+ crates/victory-loader/src/lib.rs     |   3 +
+ crates/victory-loader/src/windows.rs |   6 +
+ 5 files changed, 449 insertions(+), 1 deletion(-)
+ create mode 100644 crates/victory-loader/src/aspect.rs
+
+diff --git a/crates/victory-gpu/src/dxgi.rs b/crates/victory-gpu/src/dxgi.rs
+index 2de93f37b..914504ec3 100644
+--- a/crates/victory-gpu/src/dxgi.rs
++++ b/crates/victory-gpu/src/dxgi.rs
+@@ -225,6 +225,12 @@ const _: () = assert!(size_of::<Mode>() == 32);
+ /// (`--console series-s`) and 3840x2160 for a Series X.
+ /// shortcut: not yet the host display's own size by default; make it so
+ /// once a title is seen to render for the mode it is given.
++/// LOCAL (octo, inkVI-ultrawide): wide modes (5120x1440 = 32:9, 3440x1440 =
++/// 21:9) pass as they are. A title may still frame its camera for 16:9 (the
++/// Series X 1.0.2.1 title does): `VICTORY_ASPECT=auto` (victory-loader `aspect.rs`) then
++/// gives its camera the mode's aspect; the presenter copies the frame 1:1
++/// and the swap chain stretches it to the window (`VICTORY_BORDERLESS=1`:
++/// the monitor's size), so the mode should have the monitor's shape.
+ fn display_size() -> (u32, u32) {
+     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+     *SIZE.get_or_init(|| {
+diff --git a/crates/victory-loader/src/aspect.rs b/crates/victory-loader/src/aspect.rs
+new file mode 100644
+index 000000000..b569dbb6a
+--- /dev/null
++++ b/crates/victory-loader/src/aspect.rs
+@@ -0,0 +1,378 @@
++//! LOCAL (octo, inkVI-ultrawide): finding the title's aspect sites by byte
++//! pattern, for wide screens (32:9, 21:9). Portable (no Windows calls), so
++//! the search is tested natively; `hooks.rs` applies what it finds.
++//!
++//! The title (Series X 1.0.2.1) does not take its camera's aspect from the
++//! screen: `ComputeAspect` asks "is the screen wider than 1.5?" and picks a
++//! constant, 16:9 or 4:3, which every projection then uses with a fixed
++//! vertical field of view. On a 32:9 screen the picture is a 16:9 one
++//! stretched to twice its width. The fix keeps the title's own test and
++//! returns the screen's width / height (which that test leaves in xmm0)
++//! instead of the 16:9 constant: a 1-byte change of a jump. With the real
++//! aspect, the vertical field of view stays and the sides widen (Hor+).
++//!
++//! What is kept here is only what locates the sites: short instruction
++//! patterns (generic encodings; the addresses in them are wildcards) and the
++//! values of the float constants they load. Nothing else of the title.
++
++use victory_pe::ImageInfo;
++
++/// `VICTORY_ASPECT`: `auto` = the camera takes the screen's own aspect;
++/// `16:9` or unset = the title's behaviour (16:9 on every wide screen).
++pub const ASPECT_ENV: &str = "VICTORY_ASPECT";
++/// `VICTORY_FOV_SNAP=0`: skip the title's field-of-view fix-up for screens
++/// that are not a multiple of 16:9 (21:9 would otherwise lose height, not
++/// gain width). Not needed at 32:9 (2 x 16:9, the fix-up is x1). Default 1.
++pub const FOV_SNAP_ENV: &str = "VICTORY_FOV_SNAP";
++
++const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
++
++/// A readable view of an image, section by section, addressed by RVA.
++pub struct View<'a> {
++    sections: Vec<(u32, &'a [u8], bool)>,
++}
++
++impl<'a> View<'a> {
++    /// The readable sections of a PE file's bytes (as on disk).
++    #[cfg_attr(not(test), allow(dead_code))]
++    pub fn from_file(data: &'a [u8], info: &ImageInfo) -> Self {
++        let sections = info
++            .sections
++            .iter()
++            .filter(|s| s.characteristics & IMAGE_SCN_MEM_READ != 0)
++            .filter_map(|s| {
++                let start = s.file_offset as usize;
++                let len = s.file_size.min(s.virtual_size) as usize;
++                Some((s.rva, data.get(start..start.checked_add(len)?)?, is_code(&s.name)))
++            })
++            .collect();
++        Self { sections }
++    }
++
++    /// The readable sections of an image mapped at `base`.
++    #[cfg(windows)]
++    ///
++    /// # Safety
++    /// `base` is the image `info` describes, mapped (all readable sections
++    /// committed and readable) for as long as the view lives.
++    pub unsafe fn from_mapped(base: usize, info: &ImageInfo) -> Self {
++        let sections = info
++            .sections
++            .iter()
++            .filter(|s| s.characteristics & IMAGE_SCN_MEM_READ != 0)
++            .map(|s| {
++                // SAFETY: per this function's contract.
++                let bytes = unsafe {
++                    std::slice::from_raw_parts((base + s.rva as usize) as *const u8, s.virtual_size as usize)
++                };
++                (s.rva, bytes, is_code(&s.name))
++            })
++            .collect();
++        Self { sections }
++    }
++
++    /// `len` bytes at `rva`, when they lie in one readable section.
++    pub fn at(&self, rva: u32, len: usize) -> Option<&'a [u8]> {
++        self.sections.iter().find_map(|&(start, bytes, _)| {
++            let off = rva.checked_sub(start)? as usize;
++            bytes.get(off..off.checked_add(len)?)
++        })
++    }
++
++    fn f32_at(&self, rva: u32) -> Option<f32> {
++        Some(f32::from_le_bytes(self.at(rva, 4)?.try_into().ok()?))
++    }
++
++    /// The target of a rel32 field at `field`, for an instruction ending at `end`.
++    fn rel32(&self, field: u32, end: u32) -> Option<u32> {
++        let disp = i32::from_le_bytes(self.at(field, 4)?.try_into().ok()?);
++        end.checked_add_signed(disp)
++    }
++
++    fn code(&self) -> impl Iterator<Item = (u32, &'a [u8])> + '_ {
++        self.sections.iter().filter(|s| s.2).map(|&(rva, bytes, _)| (rva, bytes))
++    }
++}
++
++fn is_code(name: &str) -> bool {
++    name == ".text"
++}
++
++/// A byte pattern: two hex digits per byte, `??` for any byte.
++struct Pattern(Vec<Option<u8>>);
++
++impl Pattern {
++    fn new(text: &str) -> Self {
++        Self(
++            text.split_whitespace()
++                .map(|b| if b == "??" { None } else { Some(u8::from_str_radix(b, 16).expect("pattern byte")) })
++                .collect(),
++        )
++    }
++
++    fn matches(&self, bytes: &[u8]) -> bool {
++        bytes.len() >= self.0.len() && self.0.iter().zip(bytes).all(|(p, b)| p.is_none_or(|p| p == *b))
++    }
++
++    /// Every RVA in the view's code where the pattern matches.
++    fn find(&self, view: &View) -> Vec<u32> {
++        // Look for the first fixed byte, then compare the rest.
++        let Some((lead, first)) = self.0.iter().enumerate().find_map(|(i, b)| Some((i, (*b)?))) else {
++            return Vec::new();
++        };
++        let mut hits = Vec::new();
++        for (rva, bytes) in view.code() {
++            let mut from = lead;
++            while let Some(p) = bytes.get(from..).and_then(|rest| rest.iter().position(|&b| b == first)) {
++                let start = from + p - lead;
++                if self.matches(&bytes[start..]) {
++                    hits.push(rva + start as u32);
++                }
++                from += p + 1;
++            }
++        }
++        hits
++    }
++}
++
++/// One site to change: `rva` holds `expect` and gets `new`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Site {
++    pub what: &'static str,
++    pub rva: u32,
++    pub expect: &'static [u8],
++    pub new: &'static [u8],
++}
++
++const ASPECT_16_9: f32 = 16.0 / 9.0;
++const ASPECT_4_3: f32 = 4.0 / 3.0;
++
++/// `ComputeAspect`'s body after its stack set-up:
++/// `call IsWidescreen; test al,al; jne wide; vmovss xmm0,[4:3]; jmp out;
++/// wide: vmovss xmm0,[16:9]; out:` (the instruction shape alone is common:
++/// the callee and the two constants make it unique).
++const ASPECT_PATTERN: &str = "e8 ?? ?? ?? ?? 84 c0 75 0a c5 fa 10 05 ?? ?? ?? ?? eb 08 c5 fa 10 05";
++/// `IsWidescreen`: `vcvtsi2ss xmm0,[W]; vcvtsi2ss xmm1,[H]; vdivss xmm0,xmm0,xmm1;
++/// vucomiss xmm0,[1.5]; seta al; ret` (xmm0 = W / H on return).
++const WIDESCREEN_PATTERN: &str =
++    "c5 fa 2a 05 ?? ?? ?? ?? c5 f2 2a 0d ?? ?? ?? ?? c5 fa 5e c1 c5 f8 2e 05 ?? ?? ?? ?? 0f 97 c0 c3";
++
++/// The aspect sites (normally exactly one): `jne wide` (`75 0a`) becomes
++/// `jne out` (`75 12`), so a wide screen returns IsWidescreen's W / H
++/// instead of 16:9; a narrow one (or no size yet: 0 / 0 fails the test)
++/// still gets 4:3, as before.
++pub fn aspect_sites(view: &View) -> Vec<Site> {
++    let callee = Pattern::new(WIDESCREEN_PATTERN);
++    Pattern::new(ASPECT_PATTERN)
++        .find(view)
++        .into_iter()
++        .filter(|&at| {
++            let check = || -> Option<bool> {
++                let wide = view.rel32(at + 1, at + 5)?;
++                let ok = callee.matches(view.at(wide, callee.0.len())?)
++                    && view.f32_at(view.rel32(wide + 24, wide + 28)?)? == 1.5
++                    && view.f32_at(view.rel32(at + 13, at + 17)?)? == ASPECT_4_3
++                    && view.f32_at(view.rel32(at + 23, at + 27)?)? == ASPECT_16_9;
++                Some(ok)
++            };
++            check() == Some(true)
++        })
++        .map(|at| Site {
++            what: "aspect: the camera takes the screen's width / height (VICTORY_ASPECT=auto)",
++            rva: at + 5,
++            expect: &[0x84, 0xC0, 0x75, 0x0A, 0xC5],
++            new: &[0x84, 0xC0, 0x75, 0x12, 0xC5],
++        })
++        .collect()
++}
++
++/// The camera's fix-up for screens that are not 16:9:
++/// `test al,al (IsAspect16x9); jne done; vmovaps xmm0,xmm6; call SnapAspect;
++/// vmulss xmm1,xmm7,[16:9]` (then fovY = fovY * 16:9 / snapped).
++const FOV_SNAP_PATTERN: &str = "84 c0 75 15 c5 f8 28 c6 e8 ?? ?? ?? ?? c5 c2 59 0d ?? ?? ?? ??";
++
++/// The field-of-view fix-up sites (normally one): `jne done` (`75 15`)
++/// becomes `jmp done` (`eb 15`), so the vertical field of view is never
++/// scaled down for a screen shape the title snaps to (21:9 and the like).
++pub fn fov_snap_sites(view: &View) -> Vec<Site> {
++    Pattern::new(FOV_SNAP_PATTERN)
++        .find(view)
++        .into_iter()
++        .filter(|&at| view.rel32(at + 17, at + 21).and_then(|c| view.f32_at(c)) == Some(ASPECT_16_9))
++        .map(|at| Site {
++            what: "fov: no field-of-view snap for screens that are not 16:9 (VICTORY_FOV_SNAP=0)",
++            rva: at + 2,
++            expect: &[0x75, 0x15],
++            new: &[0xEB, 0x15],
++        })
++        .collect()
++}
++
++/// A title build the sites were checked on: the first 16 hex digits of its
++/// BLAKE3 and where the patterns find each site in it. The patterns locate
++/// the sites; these RVAs only confirm them.
++pub struct Build {
++    pub hash: &'static str,
++    pub aspect_rva: u32,
++    pub fov_snap_rva: u32,
++}
++
++/// Series X 1.0.2.1.
++pub const BUILDS: &[Build] = &[Build {
++    hash: "b99f876b74d4a77f",
++    aspect_rva: 0x73_c799,
++    fov_snap_rva: 0x416_3235,
++}];
++
++/// The known build `hash` (full hex) is, if any.
++pub fn build(hash: &str) -> Option<&'static Build> {
++    BUILDS.iter().find(|b| hash.starts_with(b.hash))
++}
++
++/// What `VICTORY_ASPECT` asks for: `Some(true)` = auto, `Some(false)` =
++/// the title's 16:9 (unset, empty or `16:9`), `None` = not understood.
++pub fn aspect_wanted(value: Option<&str>) -> Option<bool> {
++    match value.map(str::trim) {
++        None | Some("" | "16:9") => Some(false),
++        Some(v) if v.eq_ignore_ascii_case("auto") => Some(true),
++        Some(_) => None,
++    }
++}
++
++/// Whether `VICTORY_FOV_SNAP` turns the fix-up off (`0`).
++pub fn fov_snap_off(value: Option<&str>) -> bool {
++    value.is_some_and(|v| v.trim() == "0")
++}
++
++/// One site found exactly once, at the RVA recorded for the build.
++pub fn confirmed(found: &[Site], recorded: u32) -> Result<Site, String> {
++    match found {
++        [one] if one.rva == recorded => Ok(*one),
++        [one] => Err(format!("found at {:#x}, recorded at {recorded:#x}", one.rva)),
++        many => Err(format!("found {} times (expected once)", many.len())),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A fake code section holding a ComputeAspect-shaped site, its callee and
++    /// its constants (all at made-up places), so the search is tested without
++    /// the title.
++    fn fake(aspect: f32, wide: f32, threshold: f32) -> Vec<u8> {
++        let mut code = vec![0xCCu8; 0x400];
++        let put = |code: &mut Vec<u8>, at: usize, bytes: &[u8]| code[at..at + bytes.len()].copy_from_slice(bytes);
++        let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
++        // constants at 0x300.. (4:3 or `aspect`, 16:9 or `wide`, threshold)
++        put(&mut code, 0x300, &aspect.to_le_bytes());
++        put(&mut code, 0x304, &wide.to_le_bytes());
++        put(&mut code, 0x308, &threshold.to_le_bytes());
++        // the callee at 0x200
++        let w = 0x200;
++        let mut callee: Vec<u8> = vec![0xC5, 0xFA, 0x2A, 0x05, 0, 0, 0, 0, 0xC5, 0xF2, 0x2A, 0x0D, 0, 0, 0, 0];
++        callee.extend([0xC5, 0xFA, 0x5E, 0xC1, 0xC5, 0xF8, 0x2E, 0x05]);
++        callee.extend(rel(w + 28, 0x308));
++        callee.extend([0x0F, 0x97, 0xC0, 0xC3]);
++        put(&mut code, w, &callee);
++        // the site at 0x104 (after `sub rsp, 0x28`)
++        let s = 0x104;
++        put(&mut code, 0x100, &[0x48, 0x83, 0xEC, 0x28]);
++        let mut site = vec![0xE8];
++        site.extend(rel(s + 5, w));
++        site.extend([0x84, 0xC0, 0x75, 0x0A, 0xC5, 0xFA, 0x10, 0x05]);
++        site.extend(rel(s + 17, 0x300));
++        site.extend([0xEB, 0x08, 0xC5, 0xFA, 0x10, 0x05]);
++        site.extend(rel(s + 27, 0x304));
++        site.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
++        put(&mut code, s, &site);
++        // a FOV fix-up at 0x180 whose vmulss reads 16:9 (0x304)
++        let f = 0x180;
++        let mut fov = vec![0x84, 0xC0, 0x75, 0x15, 0xC5, 0xF8, 0x28, 0xC6, 0xE8, 0, 0, 0, 0, 0xC5, 0xC2, 0x59, 0x0D];
++        fov.extend(rel(f + 21, 0x304));
++        put(&mut code, f, &fov);
++        code
++    }
++
++    fn view(code: &[u8]) -> View<'_> {
++        View { sections: vec![(0x1000, code, true)] }
++    }
++
++    #[test]
++    fn finds_the_fake_site_once() {
++        let code = fake(ASPECT_4_3, ASPECT_16_9, 1.5);
++        let sites = aspect_sites(&view(&code));
++        assert_eq!(sites.len(), 1);
++        assert_eq!(sites[0].rva, 0x1000 + 0x109);
++        assert_eq!(&code[0x109..0x10E], sites[0].expect);
++        let fov = fov_snap_sites(&view(&code));
++        assert_eq!(fov.len(), 1);
++        assert_eq!(fov[0].rva, 0x1000 + 0x182);
++    }
++
++    #[test]
++    fn the_anchor_rejects_look_alikes() {
++        // same instruction shape, other constants: not the aspect site
++        assert!(aspect_sites(&view(&fake(1.25, ASPECT_16_9, 1.5))).is_empty());
++        assert!(aspect_sites(&view(&fake(ASPECT_4_3, 1.6, 1.5))).is_empty());
++        assert!(aspect_sites(&view(&fake(ASPECT_4_3, ASPECT_16_9, 1.4))).is_empty());
++        assert!(fov_snap_sites(&view(&fake(ASPECT_4_3, 1.6, 1.5))).is_empty());
++        // a callee of another shape
++        let mut code = fake(ASPECT_4_3, ASPECT_16_9, 1.5);
++        code[0x200 + 29] = 0x96; // setbe instead of seta
++        assert!(aspect_sites(&view(&code)).is_empty());
++    }
++
++    #[test]
++    fn the_new_jump_lands_on_the_epilogue() {
++        let code = fake(ASPECT_4_3, ASPECT_16_9, 1.5);
++        let site = aspect_sites(&view(&code))[0];
++        // jne at site+2, 2 bytes long; its new target must be `add rsp, 0x28`
++        let jne_end = (site.rva - 0x1000) as usize + 4;
++        let target = jne_end + site.new[3] as usize;
++        assert_eq!(&code[target..target + 5], &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
++        // and the old one the 16:9 load
++        assert_eq!(&code[jne_end + site.expect[3] as usize..][..4], &[0xC5, 0xFA, 0x10, 0x05]);
++    }
++
++    #[test]
++    fn switches_and_gate() {
++        assert_eq!(aspect_wanted(None), Some(false));
++        assert_eq!(aspect_wanted(Some("16:9")), Some(false));
++        assert_eq!(aspect_wanted(Some("auto")), Some(true));
++        assert_eq!(aspect_wanted(Some("AUTO ")), Some(true));
++        assert_eq!(aspect_wanted(Some("32:9")), None);
++        assert!(fov_snap_off(Some("0")));
++        assert!(!fov_snap_off(Some("1")) && !fov_snap_off(None));
++        assert!(build("b99f876b74d4a77f0123").is_some());
++        assert!(build("0123456789abcdef").is_none());
++        let site = Site { what: "", rva: 5, expect: &[], new: &[] };
++        assert!(confirmed(&[site], 5).is_ok());
++        assert!(confirmed(&[site], 6).is_err());
++        assert!(confirmed(&[site, site], 5).is_err());
++        assert!(confirmed(&[], 5).is_err());
++    }
++
++    /// The patterns against the real title, read (never written) from
++    /// `VICTORY_TEST_TITLE=<path to the title's exe>`; skipped without it.
++    #[test]
++    fn the_title_has_each_site_exactly_once() {
++        let Some(path) = std::env::var_os("VICTORY_TEST_TITLE") else {
++            eprintln!("VICTORY_TEST_TITLE not set: skipped");
++            return;
++        };
++        let data = std::fs::read(&path).expect("reading the title");
++        let hash = blake3::hash(&data).to_hex();
++        let known = build(&hash).unwrap_or_else(|| panic!("unknown title build {}", &hash[..16]));
++        let info = ImageInfo::parse(&data).expect("a PE image");
++        let view = View::from_file(&data, &info);
++        let aspect = aspect_sites(&view);
++        let fov = fov_snap_sites(&view);
++        assert_eq!(confirmed(&aspect, known.aspect_rva).map(|s| s.rva), Ok(known.aspect_rva));
++        assert_eq!(confirmed(&fov, known.fov_snap_rva).map(|s| s.rva), Ok(known.fov_snap_rva));
++        assert_eq!(view.at(aspect[0].rva, 5), Some(aspect[0].expect));
++        assert_eq!(view.at(fov[0].rva, 2), Some(fov[0].expect));
++        // the instruction shape alone is common; the anchor is what makes it one
++        assert!(Pattern::new(ASPECT_PATTERN).find(&view).len() > 1);
++    }
++}
+diff --git a/crates/victory-loader/src/hooks.rs b/crates/victory-loader/src/hooks.rs
+index b6e117fdc..444be8d5b 100644
+--- a/crates/victory-loader/src/hooks.rs
++++ b/crates/victory-loader/src/hooks.rs
+@@ -63,6 +63,61 @@ pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize
+         .count()
+ }
+ 
++/// LOCAL (octo, inkVI-ultrawide): `VICTORY_ASPECT=auto` (the camera takes
++/// the screen's aspect, for 32:9 / 21:9 screens) and `VICTORY_FOV_SNAP=0`.
++/// The sites are found by byte pattern (`aspect.rs`); a site is changed only
++/// on a known build, when the pattern finds it exactly once and where that
++/// build has it. Returns how many applied.
++///
++/// # Safety
++/// `base` is the mapped image `info` describes, whose original BLAKE3 is
++/// `hash`, and no title code is running yet.
++pub(crate) unsafe fn wide_screen(base: usize, info: &victory_pe::ImageInfo, hash: &blake3::Hash) -> usize {
++    use crate::aspect;
++    // the title's exe only, not the DLLs it ships
++    if info.is_dll() {
++        return 0;
++    }
++    let env = |name| std::env::var(name).ok();
++    let want_aspect = match aspect::aspect_wanted(env(aspect::ASPECT_ENV).as_deref()) {
++        Some(on) => on,
++        None => {
++            tracing::warn!("{} takes auto or 16:9; left at 16:9", aspect::ASPECT_ENV);
++            false
++        }
++    };
++    let want_fov = aspect::fov_snap_off(env(aspect::FOV_SNAP_ENV).as_deref());
++    if !want_aspect && !want_fov {
++        return 0;
++    }
++    let hex = hash.to_hex();
++    let Some(build) = aspect::build(&hex) else {
++        tracing::warn!(build = &hex[..16], "wide-screen hooks: unknown title build, nothing changed");
++        return 0;
++    };
++    // SAFETY: forwarded from this function's contract.
++    let view = unsafe { aspect::View::from_mapped(base, info) };
++    let mut wanted = Vec::new();
++    if want_aspect {
++        wanted.push((aspect::aspect_sites(&view), build.aspect_rva, aspect::ASPECT_ENV));
++    }
++    if want_fov {
++        wanted.push((aspect::fov_snap_sites(&view), build.fov_snap_rva, aspect::FOV_SNAP_ENV));
++    }
++    let mut applied = 0;
++    for (found, recorded, switch) in wanted {
++        match aspect::confirmed(&found, recorded) {
++            Ok(site) => {
++                let patch = Patch { what: site.what, rva: site.rva as usize, expect: site.expect, new: site.new };
++                // SAFETY: forwarded from this function's contract; the site is in .text.
++                applied += usize::from(unsafe { apply(base, &patch) });
++            }
++            Err(why) => tracing::warn!(switch, why, "wide-screen hook not applied: the pattern did not confirm the site"),
++        }
++    }
++    applied
++}
++
+ /// # Safety
+ /// See `disarm_watchdog`.
+ unsafe fn apply(base: usize, p: &Patch) -> bool {
+@@ -77,7 +132,7 @@ unsafe fn apply(base: usize, p: &Patch) -> bool {
+     if !unsafe { write(at, p.new) } {
+         return false;
+     }
+-    tracing::info!(what = p.what, "hook applied");
++    tracing::info!(what = p.what, rva = format_args!("{:#x}", p.rva), old = ?p.expect, new = ?p.new, "hook applied");
+     true
+ }
+ 
+diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
+index 300aa136c..57f200701 100644
+--- a/crates/victory-loader/src/lib.rs
++++ b/crates/victory-loader/src/lib.rs
+@@ -21,6 +21,9 @@
+ //!    point on a thread with the stack size the image asks for; from then
+ //!    on, pass every thread start and end on to the attached images.
+ 
++// LOCAL (octo, inkVI-ultrawide): the aspect sites for wide screens, found by pattern.
++#[cfg_attr(not(windows), allow(dead_code))]
++mod aspect;
+ #[cfg(windows)]
+ mod console_insn;
+ mod crash;
+diff --git a/crates/victory-loader/src/windows.rs b/crates/victory-loader/src/windows.rs
+index a2e15015d..773af3369 100644
+--- a/crates/victory-loader/src/windows.rs
++++ b/crates/victory-loader/src/windows.rs
+@@ -92,6 +92,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
+         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
+     }
++    // LOCAL (octo, inkVI-ultrawide): `VICTORY_ASPECT=auto` / `VICTORY_FOV_SNAP=0` for wide screens.
++    // SAFETY: just mapped, and no title code has run.
++    let applied = unsafe { crate::hooks::wide_screen(loaded.base(), &loaded.info, &prepared.original_hash) };
++    if applied > 0 {
++        tracing::info!(applied, "wide-screen hooks ({}, {})", crate::aspect::ASPECT_ENV, crate::aspect::FOV_SNAP_ENV);
++    }
+     // LOCAL (octo, dtmax): `VICTORY_DT_MAX=<seconds>` raises the game step's 1/15 s ceiling.
+     if let Some(secs) = crate::hooks::dt_max_from_env().filter(|_| !loaded.info.is_dll()) {
+         // SAFETY: just mapped, and no title code has run.
+-- 
+2.56.0
+

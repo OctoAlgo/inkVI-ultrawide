@@ -1,0 +1,529 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Octo <180629317+OctoAlgo@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 01:05:09 +0100
+Subject: [PATCH 4/5] VICTORY_GFX_POOL_MB / VICTORY_RT_PAGES_MB: room for
+ VICTORY_RENDER_SCALE=1.0 at 32:9; the title's out-of-memory stop reported
+
+The title makes its memory pools once at start, sized from its own table
+(a row per console model), not from the memory the layer reports. Two of
+them are too small for VICTORY_RENDER_SCALE=1.0 at VICTORY_OUTPUT=5120x1440
+on the Series X profile (render targets 2.25 times those at 2/3):
+
+- Pool #2, the title's GPU buffers and render targets: 2199 MB on Series X
+  (.rdata table +0x6186250: the total, then pools #0-#8; 13312 MB in all
+  on Series X, 8572 MB on Series S). VICTORY_GFX_POOL_MB=<MB>, 1024 to
+  4095, writes pool #2's size into both rows (a row keeps its own if
+  larger), all 160 bytes of the table compared first and left alone if
+  they differ. 4095 is the ceiling: the pool's heap gives out 32-bit
+  offsets. With the switch (or VICTORY_GFX_POOL_LOG=<s>) the pool's use is
+  logged every 30 s.
+- The render-target page pool: the frame's transient render targets share
+  64 KiB physical pages, 0x2c60 of them (710 MB) on Series X, an immediate
+  in +0x1d488a0; 1195 MB are needed. VICTORY_RT_PAGES_MB=<MB>, 711 to
+  4095, writes the page count (both immediates, each kept if larger; all
+  45 bytes compared first). Above 0x4000 pages (1 GiB, what the title's
+  page-number array holds) the array's four users (their bytes compared;
+  the image has no other reference to it) are pointed at a zeroed array of
+  ours, allocated within 2 GiB of the image; if that cannot be done the
+  count stays at 1 GiB, said so. 0xffff pages is the ceiling.
+
+When one of its pools has no room the title stops at its own
+allocation-failed int3 (+0x2219650). A vectored handler, registered for
+the title's executable when the bytes there are `call [rax+30h] ; int3`,
+logs the pool's number, the bytes asked and, for a pool heap, its use and
+its largest block ("resolution: the title ran out of memory: ..."). It
+only reads; the exception goes on as before. It is there with or without
+the switches.
+
+Runs, headless, cell checkpoint, Series X, 5120x1440, scale 1.0: without
+the switches the title stops at start (pool #2: 2181.3 of 2199 MB in use,
+23.9 MB asked; RTX 5070 Ti); with VICTORY_GFX_POOL_MB=4095 alone it stops
+at the page pool's int3 (+0x2473e88); with VICTORY_RT_PAGES_MB=1536 too it
+runs (RTX 5090: 2.0-2.9 fps against 4.4 at 2/3, VRAM 21.7 GB against 18.5
+GB by nvidia-smi; pool #2 peak 2622 MB). Off without the variables.
+
+Tests: cargo test -p victory-loader --lib resolution.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Kit-Source: own (render scale)
+Kit-Licence: GPL-3.0
+---
+ crates/victory-loader/src/resolution.rs | 419 +++++++++++++++++++++++-
+ 1 file changed, 417 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-loader/src/resolution.rs b/crates/victory-loader/src/resolution.rs
+index cfd29c06c..feccc6a6a 100644
+--- a/crates/victory-loader/src/resolution.rs
++++ b/crates/victory-loader/src/resolution.rs
+@@ -40,6 +40,20 @@
+ //!   the title divided by it (+0x28f03e8) 49 s in.
+ //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
+ //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
++//! - **GPU resource pool** (LOCAL, octo). The title makes its memory pools
++//!   once at start (+0x1e1cf60) with sizes from its own table (+0x6186250,
++//!   per console model; the layer's reported memory plays no part). Pool #2
++//!   holds its render targets and GPU buffers: 2199 MB on Series X. Render
++//!   targets grow with the render scale, and at 1.0 at 5120x1440 the pool
++//!   runs out at start (the title's allocation-failed `int3` at +0x2219650,
++//!   which this module now reports with the pool's use).
++//!   `VICTORY_GFX_POOL_MB=<MB>` (up to 4095: the pool's heap works in 32-bit
++//!   offsets) sets that pool's size and logs its use every 30 s.
++//! - **Render-target pages** (LOCAL, octo). Render targets that live
++//!   within a frame share a pool of 64 KiB pages (710 MB on Series X); at
++//!   1.0 at 5120x1440 they need 1195 MB and the title stops at +0x2473e88.
++//!   `VICTORY_RT_PAGES_MB=<MB>` (up to 4095) sets the pool's size, above
++//!   1 GiB with a page-number array of ours (see [`RT_PAGES`]).
+ 
+ /// What became of one place.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -215,6 +229,337 @@ pub const PICKER: Site = Site {
+     ],
+ };
+ 
++/// LOCAL (octo, render scale): the title's stop when an allocation fails,
++/// +0x2219620 (from its "allocate or die" +0x4fac3c0): it takes the
++/// allocator's lock, calls the allocator's vtable +0x30 and `int3`s at
++/// +0x2219650, the allocator in rbx, the size asked in rdi, the alignment
++/// in rsi. Compared: `call [rax+30h] ; int3`.
++pub const OOM_STOP: Site = Site {
++    at: 0x221964d,
++    what: "the title's allocation-failed stop",
++    bytes: &[0xff, 0x50, 0x30, 0xcc],
++};
++
++/// The `int3` of [`OOM_STOP`].
++pub const OOM_INT3: usize = 0x2219650;
++
++/// The title's memory pools by number (+0x1e1cf60 makes them at start:
++/// pointer #i at +0xaad45b8 + 8i, nine of them; the memory pickers
++/// +0x4fc99c0 read them). Pool #2 is the GPU resource pool (buffers and
++/// textures of memory types 0 and 1, +0x2474690 -> +0x221ad20).
++pub const POOLS: usize = 0xaad45b8;
++pub const POOL_COUNT: usize = 9;
++
++/// Pool #2's heap object (built by +0x5b1a7d0) and the vtable of that heap
++/// kind: its block allocator at +0x38 keeps the bytes in use at +0x20, the
++/// pool's size at +0x28 and the largest block given at +0x48.
++pub const POOL2_HEAP: usize = 0x71c2808;
++pub const HEAP_VTABLE: usize = 0x61883a0;
++const HEAP_USED: usize = 0x58;
++const HEAP_SIZE: usize = 0x60;
++const HEAP_LARGEST: usize = 0x80;
++
++/// A pool heap's use, read from the title's memory: bytes in use, the
++/// pool's size, the largest block given. `None` unless `heap` is inside
++/// the image and of the heap kind above (made already).
++///
++/// # Safety
++/// The image of `size` bytes at `base` is mapped.
++pub unsafe fn heap_use(base: usize, size: usize, heap: usize) -> Option<(u64, u64, u64)> {
++    if heap < base || heap.checked_add(HEAP_LARGEST + 8).is_none_or(|end| end > base + size) {
++        return None;
++    }
++    // SAFETY: inside the mapped image (checked); plain reads of the title's
++    // statics, a torn value only misreports.
++    unsafe {
++        let rd = |at: usize| ((heap + at) as *const u64).read_volatile();
++        (rd(0) as usize == base + HEAP_VTABLE).then(|| (rd(HEAP_USED), rd(HEAP_SIZE), rd(HEAP_LARGEST)))
++    }
++}
++
++/// The title's image, for the allocation-failed report.
++static TITLE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
++
++/// At the title's allocation-failed `int3` ([`OOM_INT3`]), says which pool,
++/// how much was asked and how much of the pool was in use. Reads only;
++/// the exception goes on to the other handlers.
++#[cfg(windows)]
++unsafe extern "system" fn oom_report(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
++    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
++    let Some(&(base, size)) = TITLE.get() else {
++        return EXCEPTION_CONTINUE_SEARCH;
++    };
++    // SAFETY: the system passes valid exception pointers.
++    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
++    if record.ExceptionCode != windows_sys::Win32::Foundation::EXCEPTION_BREAKPOINT || record.ExceptionAddress as usize != base + OOM_INT3 {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    let heap = context.Rbx as usize;
++    // SAFETY: the pool table is in the mapped image.
++    let pool = (0..POOL_COUNT).find(|i| unsafe { ((base + POOLS + 8 * i) as *const usize).read_volatile() } == heap);
++    let pool = pool.map_or_else(|| "not one of the nine".to_string(), |i| format!("#{i}"));
++    let mib = |b: u64| b as f64 / (1 << 20) as f64;
++    // SAFETY: `heap_use` checks the address is inside the image.
++    let line = match unsafe { heap_use(base, size, heap) } {
++        Some((used, total, largest)) => format!(
++            "resolution: the title ran out of memory: pool {pool} (title+{:#x}) asked for {} bytes ({:.1} MB, alignment {}), \
++             {:.1} MB of its {:.1} MB in use, {:.1} MB not ({}), largest block given {:.1} MB; VICTORY_GFX_POOL_MB raises pool #2",
++            heap - base,
++            context.Rdi,
++            mib(context.Rdi),
++            context.Rsi,
++            mib(used),
++            mib(total),
++            mib(total.saturating_sub(used)),
++            if total.saturating_sub(used) >= context.Rdi { "enough in all, but not in one piece" } else { "too little" },
++            mib(largest),
++        ),
++        None => format!(
++            "resolution: the title ran out of memory: allocator title+{:#x} (pool {pool}) asked for {} bytes ({:.1} MB, alignment {})",
++            heap.wrapping_sub(base),
++            context.Rdi,
++            mib(context.Rdi),
++            context.Rsi
++        ),
++    };
++    tracing::error!("{line}");
++    eprintln!("VIctory: {line}");
++    EXCEPTION_CONTINUE_SEARCH
++}
++
++/// Registers [`oom_report`] if the title's stop is where it is expected.
++///
++/// # Safety
++/// The image of `size` bytes at `base` stays mapped.
++#[cfg(windows)]
++pub unsafe fn report_oom(base: usize, size: usize) {
++    // SAFETY: the caller's promise.
++    if unsafe { matches(base, size, &OOM_STOP) } != Patched::Done || TITLE.set((base, size)).is_err() {
++        return;
++    }
++    // SAFETY: a handler that only reads the exception and the title's statics.
++    unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(0, Some(oom_report)) };
++}
++
++/// LOCAL (octo, render scale): the sizes of the title's memory pools, the
++/// .rdata table +0x6186250 that +0x1e1ced0 copies from at start (rows of
++/// ten qwords: the console's total, then pools #0 to #8; row 0 Series S,
++/// 8572 MB, row 1 Series X, 13312 MB, the pools adding up to it). Pool #2
++/// is the GPU resource pool (render targets and buffers): 2199 MB on
++/// Series X, 1277 MB on Series S. At `VICTORY_RENDER_SCALE=1.0` and
++/// 5120x1440 it runs out at start (the `int3` at [`OOM_INT3`]).
++pub const GFX_POOLS: Site = Site {
++    at: 0x6186250,
++    what: "the title's memory pool sizes (pool #2: GPU resources)",
++    bytes: &[
++        0x00, 0x00, 0xc0, 0x17, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0x4f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x00, 0x00, 0x20, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x27, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x18, 0x00, 0x00, 0x00, 0x00,
++        0x00, 0x00, 0x00, 0x40, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x49, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x89, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x00, 0x00, 0x30, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb0, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0xc3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x1a, 0x00, 0x00, 0x00, 0x00,
++    ],
++};
++
++/// Pool #2's qword in [`GFX_POOLS`], row 0 (Series S) and row 1 (Series X).
++const POOL2_SIZE_AT: [usize; 2] = [0x18, 0x68];
++
++/// The most pool #2 can be: its heap gives out 32-bit offsets (0xffffffff
++/// is "none", +0x10ca6d0), so the pool stays under 4 GiB.
++pub const GFX_POOL_MAX_MB: u32 = 4095;
++
++/// `VICTORY_GFX_POOL_MB=<MB>`, 1024 to [`GFX_POOL_MAX_MB`]: pool #2's size
++/// (never below the title's own). `None` if unset or out of range (said
++/// why).
++pub fn asked_gfx_pool_mb() -> Option<u32> {
++    let spec = std::env::var("VICTORY_GFX_POOL_MB").ok()?;
++    let mb = parse_gfx_pool_mb(&spec);
++    if mb.is_none() {
++        eprintln!("VIctory: VICTORY_GFX_POOL_MB={spec}: expected 1024 to {GFX_POOL_MAX_MB} (MB; the title's own: 2199 on Series X)");
++    }
++    mb
++}
++
++pub fn parse_gfx_pool_mb(spec: &str) -> Option<u32> {
++    spec.trim().parse::<u32>().ok().filter(|mb| (1024..=GFX_POOL_MAX_MB).contains(mb))
++}
++
++/// What goes at [`GFX_POOLS`] for pool #2 of `mb` MB: both rows' pool #2,
++/// each kept if already larger; nothing else changes.
++pub fn gfx_pool_code(mb: u32) -> Vec<u8> {
++    let mut c = GFX_POOLS.bytes.to_vec();
++    for at in POOL2_SIZE_AT {
++        let own = u64::from_le_bytes(c[at..at + 8].try_into().unwrap());
++        c[at..at + 8].copy_from_slice(&own.max(u64::from(mb) << 20).to_le_bytes());
++    }
++    c
++}
++
++/// With `VICTORY_GFX_POOL_MB` (or `VICTORY_GFX_POOL_LOG=<seconds>`): pool
++/// #2's use every that many seconds (30 by default) once the title has
++/// made it, and its highest so far.
++pub fn start_pool_log(base: usize, size: usize) {
++    let every = std::env::var("VICTORY_GFX_POOL_LOG").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| *s > 0);
++    let Some(every) = every.or_else(|| std::env::var_os("VICTORY_GFX_POOL_MB").map(|_| 30)) else {
++        return;
++    };
++    drop(std::thread::Builder::new().name("victory-pool-log".into()).spawn(move || {
++        let mut high = 0;
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(every));
++            // SAFETY: the image stays mapped while the title runs.
++            if let Some((used, total, largest)) = unsafe { heap_use(base, size, base + POOL2_HEAP) } {
++                high = high.max(used);
++                tracing::info!(
++                    used_mb = used >> 20,
++                    size_mb = total >> 20,
++                    highest_mb = high >> 20,
++                    largest_block_mb = largest >> 20,
++                    "resolution: the title's GPU resource pool (#2) in use"
++                );
++            }
++        }
++    }));
++}
++
++/// LOCAL (octo, render scale): the title's render-target page pool. Its
++/// render targets that live only within a frame share 64 KiB physical
++/// pages (XMemAllocatePhysicalPages, +0x5eb2780, page numbers into the
++/// array +0x75eaee0) that +0x2473e20 maps under them; it needs as many
++/// pages as its largest set of targets at once and `int3`s at +0x2473e88
++/// if that is more than the pool. The pool's page count is +0x1d488a0's
++/// immediates: 0x2c60 (710 MB) on Series X, 0x1290 (297 MB) on Series S.
++/// At `VICTORY_RENDER_SCALE=1.0` and 5120x1440 it needs 0x4ab0 pages
++/// (1195 MB, run scale-2). The array holds 0x4000 numbers (the next of the
++/// title's statics is at +0x760aee0), so above 1 GiB the four places that
++/// address it ([`RT_PAGE_ARRAY_USES`]) are pointed at a larger one of ours.
++pub const RT_PAGES: Site = Site {
++    at: 0x1d488a0,
++    what: "the title's render-target page pool size",
++    bytes: &[
++        0x56, 0x48, 0x83, 0xec, 0x20, 0xe8, 0x96, 0xc8, 0x32, 0xfe, // push rsi ; sub rsp, 20h ; call +0x75140 (Series S?)
++        0x84, 0xc0, 0xb8, 0x90, 0x12, 0x00, 0x00, // test al, al ; mov eax, 0x1290
++        0xbe, 0x60, 0x2c, 0x00, 0x00, // mov esi, 0x2c60
++        0x48, 0x0f, 0x45, 0xf0, 0x89, 0xf1, 0xc1, 0xe1, 0x10, // cmovne rsi, rax ; mov ecx, esi ; shl ecx, 16
++        0xe8, 0xbc, 0x9e, 0x16, 0x04, // call +0x5eb2780 (the pages)
++        0x48, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3, // mov rax, rsi ; ... ret
++    ],
++};
++
++/// The page counts' immediates in [`RT_PAGES`]: Series S, Series X.
++const RT_PAGES_IMM: [usize; 2] = [0xd, 0x12];
++
++/// The title's page-number array: where, and how many numbers it holds.
++pub const RT_PAGE_ARRAY: usize = 0x75eaee0;
++pub const RT_PAGE_ARRAY_LEN: u32 = 0x4000;
++
++/// Most pages there can be: +0x1d488a0 hands their bytes on as 32 bits.
++pub const RT_PAGES_MAX: u32 = 0xffff;
++
++/// The `lea reg, [rip + array]` that address the array (7 bytes each, the
++/// displacement in the last four): three in +0x2473e20, one in +0x5eb2780.
++pub const RT_PAGE_ARRAY_USES: [Site; 4] = [
++    Site { at: 0x2473fa1, what: "render-target page array use (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0x38, 0x6f, 0x17, 0x05] },
++    Site { at: 0x2474079, what: "render-target page array use (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0x60, 0x6e, 0x17, 0x05] },
++    Site { at: 0x24740ec, what: "render-target page array use (lea r11)", bytes: &[0x4c, 0x8d, 0x1d, 0xed, 0x6d, 0x17, 0x05] },
++    Site { at: 0x5eb278d, what: "render-target page array use (lea r8)", bytes: &[0x4c, 0x8d, 0x05, 0x4c, 0x87, 0x73, 0x01] },
++];
++
++/// `VICTORY_RT_PAGES_MB=<MB>`, 711 to 4095: the render-target page pool's
++/// size (never below the title's own). `None` if unset or out of range
++/// (said why).
++pub fn asked_rt_pages_mb() -> Option<u32> {
++    let spec = std::env::var("VICTORY_RT_PAGES_MB").ok()?;
++    let mb = parse_rt_pages_mb(&spec);
++    if mb.is_none() {
++        eprintln!("VIctory: VICTORY_RT_PAGES_MB={spec}: expected 711 to 4095 (MB; the title's own: 710 on Series X)");
++    }
++    mb
++}
++
++pub fn parse_rt_pages_mb(spec: &str) -> Option<u32> {
++    spec.trim().parse::<u32>().ok().filter(|mb| (711..=4095).contains(mb))
++}
++
++/// What goes at [`RT_PAGES`] for `pages` 64 KiB pages: both immediates,
++/// each kept if already larger.
++pub fn rt_pages_code(pages: u32) -> Vec<u8> {
++    let mut c = RT_PAGES.bytes.to_vec();
++    for at in RT_PAGES_IMM {
++        let own = u32::from_le_bytes(c[at..at + 4].try_into().unwrap());
++        c[at..at + 4].copy_from_slice(&own.max(pages.min(RT_PAGES_MAX)).to_le_bytes());
++    }
++    c
++}
++
++/// What goes at a use of the array (`site`) for an array at image offset
++/// `to` (may be outside the image, within 2 GiB).
++pub fn rt_page_array_use_code(site: &Site, to: isize) -> Option<Vec<u8>> {
++    let disp = i32::try_from(to - (site.at as isize + 7)).ok()?;
++    let mut c = site.bytes[..3].to_vec();
++    c.extend(disp.to_le_bytes());
++    Some(c)
++}
++
++/// Memory of ours for `len` bytes within 2 GiB of the image (above its
++/// end, else below its start), zeroed; its address, or `None`.
++#[cfg(windows)]
++fn near_image(base: usize, size: usize, len: usize) -> Option<usize> {
++    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++    const STEP: usize = 0x1_0000;
++    let above = (base + size).next_multiple_of(STEP);
++    let below = base.checked_sub(len.next_multiple_of(STEP))? & !(STEP - 1);
++    let tries = (0..1024).map(|k| above + k * STEP).chain((0..1024).filter_map(|k| below.checked_sub(k * STEP)));
++    for at in tries {
++        // SAFETY: a fresh allocation at an address we only ask for.
++        let got = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
++        if got != 0 {
++            return Some(got);
++        }
++    }
++    None
++}
++
++/// `VICTORY_RT_PAGES_MB`: the pool's page count, and above the title's
++/// array's room, a larger array of ours that the four uses address. The
++/// count goes above that room only if all four were changed; otherwise it
++/// stays at the room's 1 GiB (said so).
++///
++/// # Safety
++/// The image of `size` bytes at `base` stays mapped and no thread runs its
++/// code yet.
++#[cfg(windows)]
++pub unsafe fn apply_rt_pages(base: usize, size: usize, mb: u32) -> Vec<(&'static Site, Patched, String)> {
++    let mut done = Vec::new();
++    let mut pages = (mb * 16).min(RT_PAGES_MAX);
++    if pages > RT_PAGE_ARRAY_LEN {
++        let len = RT_PAGES_MAX as usize * 8 + 8;
++        // SAFETY (all): the caller's promise.
++        let ours = near_image(base, size, len).filter(|&a| {
++            RT_PAGE_ARRAY_USES.iter().all(|s| rt_page_array_use_code(s, a as isize - base as isize).is_some())
++                && RT_PAGE_ARRAY_USES.iter().all(|s| unsafe { matches(base, size, s) } == Patched::Done)
++        });
++        match ours {
++            Some(a) => {
++                for site in &RT_PAGE_ARRAY_USES {
++                    let code = rt_page_array_use_code(site, a as isize - base as isize).unwrap();
++                    let d = unsafe { write(base, size, site, &code) };
++                    if d != Patched::Done {
++                        // Cannot be half done: the checks above passed.
++                        pages = RT_PAGE_ARRAY_LEN;
++                    }
++                    done.push((site, d, format!("array of {} at {a:#x}", RT_PAGES_MAX)));
++                }
++            }
++            None => {
++                tracing::warn!("resolution: no room for a larger render-target page array near the title (or its uses differ): pool kept at 1 GiB");
++                pages = RT_PAGE_ARRAY_LEN;
++            }
++        }
++    }
++    let d = unsafe { write(base, size, &RT_PAGES, &rt_pages_code(pages)) };
++    done.push((&RT_PAGES, d, format!("{pages:#x} pages ({} MB)", pages / 16)));
++    done
++}
++
+ /// `rel32` from the end of an instruction at image offset `next` to `to`.
+ fn rel(to: usize, next: usize) -> [u8; 4] {
+     ((to as i64 - next as i64) as i32).to_le_bytes()
+@@ -325,6 +670,8 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
+ /// code yet.
+ #[cfg(windows)]
+ pub unsafe fn apply_asked(base: usize, size: usize) {
++    // SAFETY: the caller's promise.
++    unsafe { report_oom(base, size) };
+     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+     if let Some((w, h)) = asked_output() {
+         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+@@ -338,15 +685,26 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
+     if let Some(s) = asked_render_scale() {
+         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
+     }
++    if let Some(mb) = asked_gfx_pool_mb() {
++        asked.push((&GFX_POOLS, gfx_pool_code(mb), format!("pool #2 {mb} MB")));
++    }
++    start_pool_log(base, size);
+     if let Some(s) = asked_ffx_scale() {
+         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
+     }
+     if let Some(kind) = asked_upscaler() {
+         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+     }
+-    for (site, code, value) in asked {
++    let mut results: Vec<(&Site, Patched, String)> = asked
++        .into_iter()
+         // SAFETY: the caller's promise.
+-        let done = unsafe { write(base, size, site, &code) };
++        .map(|(site, code, value)| (site, unsafe { write(base, size, site, &code) }, value))
++        .collect();
++    if let Some(mb) = asked_rt_pages_mb() {
++        // SAFETY: the caller's promise.
++        results.extend(unsafe { apply_rt_pages(base, size, mb) });
++    }
++    for (site, done, value) in results {
+         let offset = format!("{:#x}", site.at);
+         match done {
+             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
+@@ -373,6 +731,14 @@ mod tests {
+         assert_eq!(parse_render_scale("1"), Some(1.0));
+         assert_eq!(parse_render_scale("0.4"), None);
+         assert_eq!(parse_render_scale("1.5"), None);
++        assert_eq!(parse_gfx_pool_mb("4095"), Some(4095));
++        assert_eq!(parse_gfx_pool_mb(" 3072 "), Some(3072));
++        assert_eq!(parse_gfx_pool_mb("4096"), None);
++        assert_eq!(parse_gfx_pool_mb("512"), None);
++        assert_eq!(parse_gfx_pool_mb("3g"), None);
++        assert_eq!(parse_rt_pages_mb("1536"), Some(1536));
++        assert_eq!(parse_rt_pages_mb("710"), None);
++        assert_eq!(parse_rt_pages_mb("4096"), None);
+     }
+ 
+     /// The calls and loads in the bytes compared are the ones the
+@@ -437,6 +803,55 @@ mod tests {
+         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+     }
+ 
++    /// The pool table: totals and pool #2 where expected, the pools adding
++    /// up to the total; the code changes pool #2's qwords only.
++    #[test]
++    fn the_pool_table() {
++        let q = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
++        let t = GFX_POOLS.bytes;
++        assert_eq!(t.len(), 0xa0);
++        for (row, total_mb, pool2_mb) in [(0, 8572, 1277), (1, 13312, 2199)] {
++            let r = row * 0x50;
++            assert_eq!(q(t, r), total_mb << 20);
++            assert_eq!(q(t, POOL2_SIZE_AT[row]), pool2_mb << 20);
++            assert_eq!((1..10).map(|i| q(t, r + 8 * i)).sum::<u64>(), total_mb << 20);
++        }
++        let c = gfx_pool_code(3072);
++        assert_eq!((q(&c, 0x18), q(&c, 0x68)), (3072 << 20, 3072 << 20));
++        let changed: Vec<usize> = (0..c.len()).filter(|&i| c[i] != t[i]).collect();
++        assert!(changed.iter().all(|&i| (0x18..0x20).contains(&i) || (0x68..0x70).contains(&i)));
++        // Below a row's own size that row keeps it.
++        let c = gfx_pool_code(2048);
++        assert_eq!((q(&c, 0x18), q(&c, 0x68)), (2048 << 20, 2199 << 20));
++        assert!(q(&gfx_pool_code(GFX_POOL_MAX_MB), 0x68) < 1 << 32);
++    }
++
++    #[test]
++    fn the_rt_page_codes() {
++        let imm = |c: &[u8], at: usize| u32::from_le_bytes(c[at..at + 4].try_into().unwrap());
++        assert_eq!((imm(RT_PAGES.bytes, 0xd), imm(RT_PAGES.bytes, 0x12)), (0x1290, 0x2c60));
++        assert_eq!((RT_PAGES.bytes[0xc], RT_PAGES.bytes[0x11]), (0xb8, 0xbe), "mov eax / mov esi");
++        let c = rt_pages_code(0x6000);
++        assert_eq!((imm(&c, 0xd), imm(&c, 0x12)), (0x6000, 0x6000));
++        let changed: Vec<usize> = (0..c.len()).filter(|&i| c[i] != RT_PAGES.bytes[i]).collect();
++        assert!(changed.iter().all(|&i| (0xd..0x11).contains(&i) || (0x12..0x16).contains(&i)));
++        assert_eq!(imm(&rt_pages_code(0x2000), 0x12), 0x2c60, "never below the title's own");
++        assert_eq!(imm(&rt_pages_code(0x2000), 0xd), 0x2000);
++        assert_eq!(imm(&rt_pages_code(u32::MAX), 0x12), RT_PAGES_MAX);
++        // The call in the compared bytes is the page allocation's.
++        assert_eq!((RT_PAGES.at + 0x24) as i64 + i64::from(imm(RT_PAGES.bytes, 0x20) as i32), 0x5eb2780);
++        for site in &RT_PAGE_ARRAY_USES {
++            let disp = imm(site.bytes, 3) as i32;
++            assert_eq!(site.at as i64 + 7 + i64::from(disp), RT_PAGE_ARRAY as i64);
++            let c = rt_page_array_use_code(site, 0xb07_0000).unwrap();
++            assert_eq!(c[..3], site.bytes[..3]);
++            assert_eq!(site.at as i64 + 7 + i64::from(imm(&c, 3) as i32), 0xb07_0000);
++        }
++        assert!(rt_page_array_use_code(&RT_PAGE_ARRAY_USES[0], 0x1_0000_0000).is_none());
++        // 4095 MB fits the 32 bits the page bytes are handed on in.
++        assert!(u64::from(RT_PAGES_MAX) << 16 < 1 << 32);
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn a_site_is_written_only_over_its_bytes() {
+-- 
+2.56.0
+

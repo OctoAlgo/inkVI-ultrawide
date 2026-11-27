@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Octo <180629317+OctoAlgo@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 14:47:49 +0100
+Subject: [PATCH 1/5] VICTORY_BORDERLESS=1: a borderless window at the
+ monitor's size, outside the prefix's Wine virtual desktop
+
+The title's main window (top-level, with a caption) becomes a WS_POPUP at
+the primary monitor's size (SM_CXSCREEN/SM_CYSCREEN), which window managers
+take as fullscreen; the swap chain stretches the frame to it. A monitor of
+another shape than the window the title asked for gets the largest window
+of the title's shape, centred; with VICTORY_ASPECT=auto (patch 0002: the
+camera takes the screen's aspect) the window fills the whole monitor.
+Under Wine a process inherits its parent's desktop, and wine starts victory
+through start.exe, on the prefix's virtual desktop when it has one (which
+frames the window and boxes it in): with VICTORY_BORDERLESS=1 victory
+starts itself again in a child on a desktop of its own
+("victory-borderless", not virtual) with the same standard handles, and
+waits for it. Only under Wine (ntdll exports wine_get_version, looked up
+with GetModuleHandle + GetProcAddress): on Windows there is no virtual
+desktop, the restart is skipped and the popup alone does the job.
+VICTORY_TITLE_FPS=0 keeps the fps numbers out of the window text (default 0
+with VICTORY_BORDERLESS=1; the in-picture counter shows them).
+Off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Kit-Source: own (window)
+Kit-Licence: GPL-3.0
+---
+ apps/victory/src/main.rs                    |   6 +
+ crates/victory-gpu/src/host.rs              |  12 ++
+ crates/victory-hle/Cargo.toml               |   3 +
+ crates/victory-hle/src/modules/lifecycle.rs | 166 +++++++++++++++++++-
+ 4 files changed, 185 insertions(+), 2 deletions(-)
+
+diff --git a/apps/victory/src/main.rs b/apps/victory/src/main.rs
+index ead9f7c88..20c43157e 100644
+--- a/apps/victory/src/main.rs
++++ b/apps/victory/src/main.rs
+@@ -130,6 +130,12 @@ enum Console {
+ 
+ fn main() -> Result<()> {
+     victory_core::logging::init("info");
++    // `VICTORY_BORDERLESS=1`: the title runs in a child on a desktop of its
++    // own (not the prefix's virtual desktop); this process only waits for it.
++    #[cfg(windows)]
++    if let Some(code) = victory_hle::modules::lifecycle::run_on_own_desktop() {
++        std::process::exit(code as i32);
++    }
+     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
+     #[cfg(all(windows, feature = "diagnostics"))]
+     if victory_hle::modules::audio::capture::child() {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 21e9ecc11..006d7eaac 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -16355,6 +16355,18 @@ impl Meter {
+                 }
+             }
+         }
++        // The numbers go in the window's text unless `VICTORY_TITLE_FPS=0`
++        // (default 0 with `VICTORY_BORDERLESS=1`: no caption shows them, and the
++        // text stays the title's own for window-manager rules; the in-picture
++        // counter, `VICTORY_FPS_COUNTER`, shows the frame rate).
++        static TITLE_FPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let title_fps = *TITLE_FPS.get_or_init(|| match std::env::var_os("VICTORY_TITLE_FPS") {
++            Some(v) => v != "0",
++            None => std::env::var_os("VICTORY_BORDERLESS").is_none_or(|v| v != "1"),
++        });
++        if !title_fps {
++            return;
++        }
+         if self.caption.is_none() {
+             // The window's own text, read without a message.
+             let mut buffer = vec![0u16; 512];
+diff --git a/crates/victory-hle/Cargo.toml b/crates/victory-hle/Cargo.toml
+index a2fa943c5..b3d2d3f4d 100644
+--- a/crates/victory-hle/Cargo.toml
++++ b/crates/victory-hle/Cargo.toml
+@@ -23,11 +23,14 @@ windows-sys = { workspace = true, features = [
+     "Win32_Media",
+     "Win32_Security",
+     "Win32_Storage_FileSystem",
++    "Win32_System_Console",
+     "Win32_System_Diagnostics_Debug",
++    "Win32_System_Environment",
+     "Win32_System_LibraryLoader",
+     "Win32_System_Memory",
+     "Win32_System_Power",
+     "Win32_System_ProcessStatus",
++    "Win32_System_StationsAndDesktops",
+     "Win32_System_Threading",
+     "Win32_UI_Input_KeyboardAndMouse",
+     "Win32_UI_Input_XboxController",
+diff --git a/crates/victory-hle/src/modules/lifecycle.rs b/crates/victory-hle/src/modules/lifecycle.rs
+index b7a244575..58bf27c89 100644
+--- a/crates/victory-hle/src/modules/lifecycle.rs
++++ b/crates/victory-hle/src/modules/lifecycle.rs
+@@ -75,7 +75,10 @@ pub extern "system" fn CreateWindowExW(
+ ) -> HWND {
+     no_ghosting();
+     let asked = (width, height);
+-    let (x, y, width, height) = fit(parent, x, y, width, height);
++    let (ex_style, style, (x, y, width, height)) = match borderless(parent, ex_style, style, (width, height)) {
++        Some((ex_style, style, rect)) => (ex_style, style, rect),
++        None => (ex_style, style, fit(parent, x, y, width, height)),
++    };
+     // SAFETY: the title's own arguments, forwarded (the size fitted).
+     let hwnd = unsafe {
+         wm::CreateWindowExW(
+@@ -109,7 +112,10 @@ pub extern "system" fn CreateWindowExA(
+ ) -> HWND {
+     no_ghosting();
+     let asked = (width, height);
+-    let (x, y, width, height) = fit(parent, x, y, width, height);
++    let (ex_style, style, (x, y, width, height)) = match borderless(parent, ex_style, style, (width, height)) {
++        Some((ex_style, style, rect)) => (ex_style, style, rect),
++        None => (ex_style, style, fit(parent, x, y, width, height)),
++    };
+     // SAFETY: the title's own arguments, forwarded (the size fitted).
+     let hwnd = unsafe {
+         wm::CreateWindowExA(
+@@ -126,6 +132,162 @@ pub extern "system" fn CreateWindowExA(
+     hwnd
+ }
+ 
++/// `VICTORY_BORDERLESS=1`: the title's main window (top-level, with a
++/// caption) is made a borderless popup covering the whole primary monitor,
++/// as PC games' "borderless fullscreen" does; the swap chain stretches the
++/// frame to it. Window managers (Wine's X11 and Wayland drivers) take a
++/// popup the size of the screen as fullscreen. A monitor of another shape
++/// than the window the title asked for (a 32:9 one for a 16:9 title) gets
++/// the largest window of the title's shape, centred, so nothing stretches.
++/// Off by default.
++fn borderless(
++    parent: HWND,
++    ex_style: u32,
++    style: u32,
++    asked: (i32, i32),
++) -> Option<(u32, u32, (i32, i32, i32, i32))> {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_BORDERLESS").is_some_and(|v| v == "1"));
++    if !on || !parent.is_null() || style & wm::WS_CHILD != 0 || style & wm::WS_CAPTION != wm::WS_CAPTION {
++        return None;
++    }
++    // SAFETY: plain queries.
++    let (w, h) = unsafe {
++        (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN))
++    };
++    if w <= 0 || h <= 0 {
++        return None;
++    }
++    let (sw, sh) = (w, h);
++    // With VICTORY_ASPECT=auto the title's camera takes the screen's aspect, so the window fills the whole monitor
++    // instead of keeping the 16:9 shape the title asked for.
++    let fill = std::env::var_os("VICTORY_ASPECT").is_some_and(|v| v == "auto");
++    let (w, h) = match asked {
++        (aw, ah) if aw > 0 && ah > 0 && !fill => {
++            let shape = f64::from(aw) / f64::from(ah);
++            if (f64::from(w) / f64::from(h) - shape).abs() < 0.01 * shape {
++                (w, h)
++            } else if f64::from(w) / f64::from(h) > shape {
++                ((f64::from(h) * shape).round() as i32, h)
++            } else {
++                (w, (f64::from(w) / shape).round() as i32)
++            }
++        }
++        _ => (w, h),
++    };
++    let (x, y) = ((sw - w) / 2, (sh - h) / 2);
++    let style = (style & !(wm::WS_OVERLAPPEDWINDOW | wm::WS_BORDER | wm::WS_DLGFRAME)) | wm::WS_POPUP;
++    let ex_style = ex_style
++        & !(wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE);
++    tracing::info!(w, h, x, y, monitor = ?(sw, sh), "title window made borderless on the primary monitor");
++    Some((ex_style, style, (x, y, w, h)))
++}
++
++/// `VICTORY_BORDERLESS=1`: runs this command again in a child on a Wine
++/// desktop of its own and returns the child's exit code (`None`: already
++/// there, not asked, or the child could not start; then go on here).
++/// A Wine process inherits its parent's desktop, and wine starts `victory`
++/// through start.exe, on the prefix's virtual desktop when it has one
++/// (`HKCU\Software\Wine\Explorer` `Desktop`), which frames the title's
++/// window and boxes it in. A desktop named other than "Default" with no
++/// size under `Explorer\Desktops` is not virtual: the title's window then
++/// goes straight to the host's window manager. The child keeps our
++/// standard handles, so its log goes where ours goes.
++/// Only under Wine (its ntdll exports `wine_get_version`): on Windows the
++/// title's window is on the user's own desktop already, and the borderless
++/// popup alone does the job.
++pub fn run_on_own_desktop() -> Option<u32> {
++    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
++    use windows_sys::Win32::System::Console::{
++        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
++    };
++    use windows_sys::Win32::System::Environment::GetCommandLineW;
++    use windows_sys::Win32::System::Threading::{
++        CreateProcessW, GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
++        STARTUPINFOW, WaitForSingleObject,
++    };
++    const DESKTOP: &str = "victory-borderless";
++    if std::env::var_os("VICTORY_BORDERLESS").is_none_or(|v| v != "1") {
++        return None;
++    }
++    if !super::xmem::on_wine() {
++        tracing::info!("not under Wine: no desktop of our own, the borderless window stays on this one");
++        return None;
++    }
++    if std::env::var_os("VICTORY_ON_DESKTOP").is_some() {
++        tracing::info!(desktop = ?thread_desktop(), "running on our own desktop");
++        return None;
++    }
++    // SAFETY: called first thing in `main`, before any other thread reads
++    // the environment.
++    unsafe { std::env::set_var("VICTORY_ON_DESKTOP", DESKTOP) };
++    let mut desktop: Vec<u16> = format!("WinSta0\\{DESKTOP}").encode_utf16().chain([0]).collect();
++    // SAFETY: the process's own command line, copied (CreateProcessW may
++    // write to it); plain structures for CreateProcessW, handles closed.
++    unsafe {
++        let line = GetCommandLineW();
++        let mut command: Vec<u16> =
++            (0..).map(|i| *line.add(i)).take_while(|&c| c != 0).chain([0]).collect();
++        let mut startup: STARTUPINFOW = std::mem::zeroed();
++        startup.cb = size_of::<STARTUPINFOW>() as u32;
++        startup.lpDesktop = desktop.as_mut_ptr();
++        startup.dwFlags = STARTF_USESTDHANDLES;
++        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
++        startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
++        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
++        let mut info: PROCESS_INFORMATION = std::mem::zeroed();
++        let made = CreateProcessW(
++            std::ptr::null(),
++            command.as_mut_ptr(),
++            std::ptr::null(),
++            std::ptr::null(),
++            1,
++            0,
++            std::ptr::null(),
++            std::ptr::null(),
++            &startup,
++            &mut info,
++        );
++        if made == 0 {
++            tracing::warn!(error = std::io::Error::last_os_error().to_string(), "could not start on our own desktop; staying on this one");
++            return None;
++        }
++        tracing::info!(pid = info.dwProcessId, desktop = DESKTOP, "started on our own desktop (no Wine virtual desktop); waiting for it");
++        CloseHandle(info.hThread);
++        let mut code = 1;
++        if WaitForSingleObject(info.hProcess, INFINITE) == WAIT_FAILED
++            || GetExitCodeProcess(info.hProcess, &mut code) == 0
++        {
++            code = 1;
++        }
++        CloseHandle(info.hProcess);
++        Some(code)
++    }
++}
++
++/// The calling thread's desktop's name.
++fn thread_desktop() -> String {
++    use windows_sys::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME};
++    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
++    let mut name = [0u16; 128];
++    let mut len = 0;
++    // SAFETY: our thread's desktop handle (not to be closed) and a buffer of that size.
++    let ok = unsafe {
++        GetUserObjectInformationW(
++            GetThreadDesktop(GetCurrentThreadId()),
++            UOI_NAME,
++            name.as_mut_ptr().cast(),
++            size_of_val(&name) as u32,
++            &mut len,
++        )
++    };
++    if ok == 0 {
++        return String::new();
++    }
++    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
++    String::from_utf16_lossy(&name[..end])
++}
++
+ /// Turns off window ghosting for the process, once, before the title's
+ /// first window: a window whose thread has not taken a message for five
+ /// seconds is otherwise covered by a "not responding" ghost the system
+-- 
+2.56.0
+

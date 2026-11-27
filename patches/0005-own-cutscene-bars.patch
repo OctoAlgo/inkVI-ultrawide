@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Octo <180629317+OctoAlgo@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 02:09:56 +0100
+Subject: [PATCH 5/5] VICTORY_CUTSCENE_BARS=0 shows cutscenes without the
+ title's cinematic bars
+
+At 5120x1440 the title's cutscenes are a centred 2880x1280 picture with
+black bars on all four sides. The bars are the title's own: its
+cinematic-bars update (1.0.2.1 +0x1914670, main thread) takes the
+cutscene's shape C (2:1 in the opening cutscene of the cell checkpoint)
+and sizes them as fractions of the screen, 0.5 * (1 - 16:9 / C) top and
+bottom and 0.5 * (1 - C / aspect) left and right, then stores the pair
+with one vmovlps (+0x1914946). The render thread draws them as black
+rectangles over the full-width picture (+0x12a45f0) from a copy of that
+record; the 3D passes only cut their scissor to the top/bottom size.
+
+VICTORY_CUTSCENE_BARS=0 turns the vmulps before that store into a vxorps
+(+0x1914942), so both sizes are 0: no bars, full scissor, the picture as
+the camera renders it (Hor+ under VICTORY_ASPECT=auto).
+VICTORY_CUTSCENE_BARS=letterbox turns the vmovlps into a vmovss, so only
+the top/bottom size is stored and the left/right one stays at 0 (its
+start value): 5120x1280 at 32:9 (not run yet). Unset or 1 = the
+title's bars.
+
+The site is found by pattern (aspect.rs, anchored on the record's layout:
+sizes = amounts + 0xc, alpha byte just before the sizes), confirmed at
+the build's recorded RVA, the bytes checked and the change logged, title
+executable only. Diagnostics builds: VICTORY_BARS_PROBE=<s> logs the
+record (bars up, amount, shape, both sizes, aspect) when it changes.
+
+Run bars-2 (diag, 5090, 5120x1440): hook applied, probe "up=1 shape=2.0
+top_bottom=0 left_right=0 aspect=3.5556" in the cutscene, the captured
+cutscene frames fill 5120x1440 and its 3D passes' scissor is the full
+3413x960 (run bars-1 without the switch: 2880x1280, scissor rows 37..923).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Kit-Source: own (ultrawide)
+Kit-Licence: GPL-3.0
+---
+ crates/victory-loader/src/aspect.rs  | 145 +++++++++++++++++++++++++++
+ crates/victory-loader/src/hooks.rs   |  63 +++++++++++-
+ crates/victory-loader/src/windows.rs |  12 ++-
+ 3 files changed, 217 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-loader/src/aspect.rs b/crates/victory-loader/src/aspect.rs
+index b569dbb6a..ab0f325d2 100644
+--- a/crates/victory-loader/src/aspect.rs
++++ b/crates/victory-loader/src/aspect.rs
+@@ -24,6 +24,10 @@ pub const ASPECT_ENV: &str = "VICTORY_ASPECT";
+ /// that are not a multiple of 16:9 (21:9 would otherwise lose height, not
+ /// gain width). Not needed at 32:9 (2 x 16:9, the fix-up is x1). Default 1.
+ pub const FOV_SNAP_ENV: &str = "VICTORY_FOV_SNAP";
++/// `VICTORY_CUTSCENE_BARS`: `0` = no cinematic bars at all (cutscenes fill
++/// the screen), `letterbox` = only the top and bottom ones (no bars left and
++/// right); unset or `1` = the title's bars. See [`bars_sites`].
++pub const BARS_ENV: &str = "VICTORY_CUTSCENE_BARS";
+ 
+ const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+ 
+@@ -208,6 +212,91 @@ pub fn fov_snap_sites(view: &View) -> Vec<Site> {
+         .collect()
+ }
+ 
++/// What `VICTORY_CUTSCENE_BARS` asks for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Bars {
++    /// The title's bars (unset, empty or `1`).
++    Title,
++    /// No cinematic bars (`0`).
++    Off,
++    /// Only the top and bottom bars (`letterbox`).
++    Letterbox,
++}
++
++/// What `VICTORY_CUTSCENE_BARS` asks for; `None` = not understood.
++pub fn bars_wanted(value: Option<&str>) -> Option<Bars> {
++    match value.map(str::trim) {
++        None | Some("" | "1") => Some(Bars::Title),
++        Some("0") => Some(Bars::Off),
++        Some(v) if v.eq_ignore_ascii_case("letterbox") => Some(Bars::Letterbox),
++        Some(_) => None,
++    }
++}
++
++/// The end of the title's cinematic-bars update (1.0.2.1: in +0x1914670),
++/// which turns the screen's shape into the bars' sizes as fractions of the
++/// screen and stores them as a pair, top/bottom then left/right:
++/// `vcmpnltps xmm0,xmm0,xmm2; vmovsd xmm2,[amounts]; vmulps xmm1,xmm1,xmm3;
++/// vandps xmm0,xmm0,xmm1; vmulps xmm0,xmm2,xmm0; vmovlps [sizes],xmm0;
++/// mov byte [alpha],0xff`. The anchor: `sizes` is `amounts` + 0xc and the
++/// alpha byte sits just before `sizes` (one record of the title's).
++///
++/// Why the bars: the title shows cutscenes at a cinematic shape `C` (2:1 in
++/// the ones seen) and sizes the bars as `1 - 16:9 / C` (top and bottom) and
++/// `1 - C / aspect` (left and right), with `aspect` the camera's (the
++/// screen's under `VICTORY_ASPECT=auto`). At 32:9 that is a centred
++/// 2880 x 1280 picture in 5120 x 1440. The render thread draws the bars as
++/// black rectangles over the full picture (+0x12a45f0) from a copy of these
++/// sizes; other passes only test whether bars are up.
++const BARS_PATTERN: &str =
++    "c5 f8 c2 c2 05 c5 fb 10 15 ?? ?? ?? ?? c5 f0 59 cb c5 f8 54 c1 c5 e8 59 c0 c5 f8 13 05 ?? ?? ?? ?? c6 05 ?? ?? ?? ?? ff";
++/// Where the `vmulps xmm0,xmm2,xmm0` and the `vmovlps` are in the pattern.
++const BARS_MUL: u32 = 21;
++const BARS_STORE: u32 = 25;
++
++/// The cinematic-bars sites (normally one) for `mode`:
++/// - `Off`: `vmulps xmm0,xmm2,xmm0` becomes `vxorps xmm0,xmm0,xmm0`, so both
++///   sizes are stored as 0 (no bars; the rectangles drawn are empty);
++/// - `Letterbox`: `vmovlps [sizes],xmm0` becomes `vmovss [sizes],xmm0`, so
++///   only the top/bottom size is stored and the left/right one keeps its
++///   start value, 0 (the title zeroes both at start).
++pub fn bars_sites(view: &View, mode: Bars) -> Vec<Site> {
++    let (offset, what, expect, new): (u32, _, &'static [u8], &'static [u8]) = match mode {
++        Bars::Title => return Vec::new(),
++        Bars::Off => (
++            BARS_MUL,
++            "cutscene bars: none (VICTORY_CUTSCENE_BARS=0)",
++            &[0xC5, 0xE8, 0x59, 0xC0],
++            &[0xC5, 0xF8, 0x57, 0xC0],
++        ),
++        Bars::Letterbox => (
++            BARS_STORE,
++            "cutscene bars: top and bottom only (VICTORY_CUTSCENE_BARS=letterbox)",
++            &[0xC5, 0xF8, 0x13, 0x05],
++            &[0xC5, 0xFA, 0x11, 0x05],
++        ),
++    };
++    Pattern::new(BARS_PATTERN)
++        .find(view)
++        .into_iter()
++        .filter(|&at| {
++            let amounts = view.rel32(at + 9, at + 13);
++            let sizes = view.rel32(at + 29, at + 33);
++            let alpha = view.rel32(at + 35, at + 40);
++            matches!((amounts, sizes, alpha), (Some(a), Some(s), Some(c)) if s == a + 0xc && c + 4 == s)
++        })
++        .map(|at| Site { what, rva: at + offset, expect, new })
++        .collect()
++}
++
++/// Where the bars site for `mode` is in `build` (the pattern finds it; this confirms).
++pub fn bars_rva(build: &Build, mode: Bars) -> u32 {
++    match mode {
++        Bars::Letterbox => build.bars_rva - BARS_MUL + BARS_STORE,
++        _ => build.bars_rva,
++    }
++}
++
+ /// A title build the sites were checked on: the first 16 hex digits of its
+ /// BLAKE3 and where the patterns find each site in it. The patterns locate
+ /// the sites; these RVAs only confirm them.
+@@ -215,6 +304,8 @@ pub struct Build {
+     pub hash: &'static str,
+     pub aspect_rva: u32,
+     pub fov_snap_rva: u32,
++    /// The bars' `vmulps` (see [`bars_sites`]).
++    pub bars_rva: u32,
+ }
+ 
+ /// Series X 1.0.2.1.
+@@ -222,6 +313,7 @@ pub const BUILDS: &[Build] = &[Build {
+     hash: "b99f876b74d4a77f",
+     aspect_rva: 0x73_c799,
+     fov_snap_rva: 0x416_3235,
++    bars_rva: 0x191_4942,
+ }];
+ 
+ /// The known build `hash` (full hex) is, if any.
+@@ -353,6 +445,54 @@ mod tests {
+         assert!(confirmed(&[], 5).is_err());
+     }
+ 
++    /// A fake bars update at 0x80 whose stores point at a made-up record:
++    /// amounts at `amounts`, sizes at `sizes`, the alpha byte at `alpha`.
++    fn fake_bars(amounts: usize, sizes: usize, alpha: usize) -> Vec<u8> {
++        let mut code = vec![0xCCu8; 0x400];
++        let rel = |from_end: usize, to: usize| ((to as i64 - from_end as i64) as i32).to_le_bytes();
++        let at = 0x80;
++        let mut b = vec![0xC5, 0xF8, 0xC2, 0xC2, 0x05, 0xC5, 0xFB, 0x10, 0x15];
++        b.extend(rel(at + 13, amounts));
++        b.extend([0xC5, 0xF0, 0x59, 0xCB, 0xC5, 0xF8, 0x54, 0xC1, 0xC5, 0xE8, 0x59, 0xC0, 0xC5, 0xF8, 0x13, 0x05]);
++        b.extend(rel(at + 33, sizes));
++        b.extend([0xC6, 0x05]);
++        b.extend(rel(at + 40, alpha));
++        b.push(0xFF);
++        code[at..at + b.len()].copy_from_slice(&b);
++        code
++    }
++
++    #[test]
++    fn finds_the_bars_site_by_mode() {
++        let code = fake_bars(0x300, 0x30c, 0x308);
++        let v = view(&code);
++        assert!(bars_sites(&v, Bars::Title).is_empty());
++        let off = bars_sites(&v, Bars::Off);
++        assert_eq!(off.len(), 1);
++        assert_eq!(off[0].rva, 0x1000 + 0x80 + 21);
++        assert_eq!(&code[0x80 + 21..0x80 + 25], off[0].expect);
++        let letterbox = bars_sites(&v, Bars::Letterbox);
++        assert_eq!(letterbox.len(), 1);
++        assert_eq!(letterbox[0].rva, 0x1000 + 0x80 + 25);
++        assert_eq!(&code[0x80 + 25..0x80 + 29], letterbox[0].expect);
++        // the record layout is the anchor
++        assert!(bars_sites(&view(&fake_bars(0x300, 0x310, 0x30c)), Bars::Off).is_empty());
++        assert!(bars_sites(&view(&fake_bars(0x300, 0x30c, 0x304)), Bars::Off).is_empty());
++        // the recorded RVA per mode
++        let b = Build { hash: "", aspect_rva: 0, fov_snap_rva: 0, bars_rva: 0x1000 + 0x80 + 21 };
++        assert_eq!(bars_rva(&b, Bars::Off), off[0].rva);
++        assert_eq!(bars_rva(&b, Bars::Letterbox), letterbox[0].rva);
++    }
++
++    #[test]
++    fn the_bars_switch() {
++        assert_eq!(bars_wanted(None), Some(Bars::Title));
++        assert_eq!(bars_wanted(Some("1")), Some(Bars::Title));
++        assert_eq!(bars_wanted(Some(" 0 ")), Some(Bars::Off));
++        assert_eq!(bars_wanted(Some("Letterbox")), Some(Bars::Letterbox));
++        assert_eq!(bars_wanted(Some("off")), None);
++    }
++
+     /// The patterns against the real title, read (never written) from
+     /// `VICTORY_TEST_TITLE=<path to the title's exe>`; skipped without it.
+     #[test]
+@@ -372,6 +512,11 @@ mod tests {
+         assert_eq!(confirmed(&fov, known.fov_snap_rva).map(|s| s.rva), Ok(known.fov_snap_rva));
+         assert_eq!(view.at(aspect[0].rva, 5), Some(aspect[0].expect));
+         assert_eq!(view.at(fov[0].rva, 2), Some(fov[0].expect));
++        for mode in [Bars::Off, Bars::Letterbox] {
++            let bars = bars_sites(&view, mode);
++            assert_eq!(confirmed(&bars, bars_rva(known, mode)).map(|s| s.rva), Ok(bars_rva(known, mode)));
++            assert_eq!(view.at(bars[0].rva, 4), Some(bars[0].expect));
++        }
+         // the instruction shape alone is common; the anchor is what makes it one
+         assert!(Pattern::new(ASPECT_PATTERN).find(&view).len() > 1);
+     }
+diff --git a/crates/victory-loader/src/hooks.rs b/crates/victory-loader/src/hooks.rs
+index 444be8d5b..7ab9f860e 100644
+--- a/crates/victory-loader/src/hooks.rs
++++ b/crates/victory-loader/src/hooks.rs
+@@ -64,7 +64,8 @@ pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize
+ }
+ 
+ /// LOCAL (octo, inkVI-ultrawide): `VICTORY_ASPECT=auto` (the camera takes
+-/// the screen's aspect, for 32:9 / 21:9 screens) and `VICTORY_FOV_SNAP=0`.
++/// the screen's aspect, for 32:9 / 21:9 screens), `VICTORY_FOV_SNAP=0` and
++/// `VICTORY_CUTSCENE_BARS=0|letterbox` (cutscenes without the title's bars).
+ /// The sites are found by byte pattern (`aspect.rs`); a site is changed only
+ /// on a known build, when the pattern finds it exactly once and where that
+ /// build has it. Returns how many applied.
+@@ -87,7 +88,14 @@ pub(crate) unsafe fn wide_screen(base: usize, info: &victory_pe::ImageInfo, hash
+         }
+     };
+     let want_fov = aspect::fov_snap_off(env(aspect::FOV_SNAP_ENV).as_deref());
+-    if !want_aspect && !want_fov {
++    let bars = match aspect::bars_wanted(env(aspect::BARS_ENV).as_deref()) {
++        Some(mode) => mode,
++        None => {
++            tracing::warn!("{} takes 0, letterbox or 1; the title's bars kept", aspect::BARS_ENV);
++            aspect::Bars::Title
++        }
++    };
++    if !want_aspect && !want_fov && bars == aspect::Bars::Title {
+         return 0;
+     }
+     let hex = hash.to_hex();
+@@ -104,6 +112,9 @@ pub(crate) unsafe fn wide_screen(base: usize, info: &victory_pe::ImageInfo, hash
+     if want_fov {
+         wanted.push((aspect::fov_snap_sites(&view), build.fov_snap_rva, aspect::FOV_SNAP_ENV));
+     }
++    if bars != aspect::Bars::Title {
++        wanted.push((aspect::bars_sites(&view, bars), aspect::bars_rva(build, bars), aspect::BARS_ENV));
++    }
+     let mut applied = 0;
+     for (found, recorded, switch) in wanted {
+         match aspect::confirmed(&found, recorded) {
+@@ -336,3 +347,51 @@ pub(crate) fn start_dt_probe(base: usize, hash: &blake3::Hash) {
+         }
+     });
+ }
++
++/// Environment variable (diagnostics, 1.0.2.1 only): every `<seconds>`, when
++/// it changed, an info line with the title's cinematic-bars state (the
++/// record `aspect::bars_sites` writes into, read here only): whether bars
++/// are up, their fade amount, the cutscene's shape and the two sizes as
++/// fractions of the screen (top/bottom, left/right), and the camera's aspect.
++#[cfg(feature = "diagnostics")]
++pub(crate) const BARS_PROBE_ENV: &str = "VICTORY_BARS_PROBE";
++
++/// Starts the `VICTORY_BARS_PROBE` thread.
++#[cfg(feature = "diagnostics")]
++pub(crate) fn start_bars_probe(base: usize, hash: &blake3::Hash) {
++    /// The main thread's bars record (+0x1914670 writes it): +4 fade
++    /// amount, +0xc alpha byte, +0xd up, +0x10 top/bottom size, +0x14
++    /// left/right size; the cutscene's shape (-1 = none); the aspect global.
++    const RECORD: usize = 0x98c_16c8;
++    const SHAPE: usize = 0x801_2a30;
++    const ASPECT: usize = 0x6c3_2270;
++    let Some(every) = std::env::var(BARS_PROBE_ENV).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0) else {
++        return;
++    };
++    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
++        return;
++    }
++    std::thread::spawn(move || {
++        // SAFETY (all reads): statics in the mapped .data/.bss of this exact build; torn reads are harmless here.
++        let rb = |a: usize| unsafe { ((base + a) as *const u8).read_volatile() };
++        let rf = |a: usize| unsafe { ((base + a) as *const f32).read_volatile() };
++        let mut last = String::new();
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs_f64(every));
++            let now = format!(
++                "up={} alpha={} amount={:.3} shape={:.4} top_bottom={:.4} left_right={:.4} aspect={:.4}",
++                rb(RECORD + 0xd),
++                rb(RECORD + 0xc),
++                rf(RECORD + 4),
++                rf(SHAPE),
++                rf(RECORD + 0x10),
++                rf(RECORD + 0x14),
++                rf(ASPECT)
++            );
++            if now != last {
++                tracing::info!(state = %now, "bars probe ({BARS_PROBE_ENV})");
++                last = now;
++            }
++        }
++    });
++}
+diff --git a/crates/victory-loader/src/windows.rs b/crates/victory-loader/src/windows.rs
+index 3fb0d3a04..7a99edb9c 100644
+--- a/crates/victory-loader/src/windows.rs
++++ b/crates/victory-loader/src/windows.rs
+@@ -96,7 +96,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+     // SAFETY: just mapped, and no title code has run.
+     let applied = unsafe { crate::hooks::wide_screen(loaded.base(), &loaded.info, &prepared.original_hash) };
+     if applied > 0 {
+-        tracing::info!(applied, "wide-screen hooks ({}, {})", crate::aspect::ASPECT_ENV, crate::aspect::FOV_SNAP_ENV);
++        tracing::info!(
++            applied,
++            "wide-screen hooks ({}, {}, {})",
++            crate::aspect::ASPECT_ENV,
++            crate::aspect::FOV_SNAP_ENV,
++            crate::aspect::BARS_ENV
++        );
+     }
+     // LOCAL (octo, inkVI-ultrawide): `VICTORY_OUTPUT=WxH` / `VICTORY_RENDER_SCALE` (avatarmanz's resolution.rs): the title's
+     // own output size, so a 32:9 screen gets a 32:9 picture, not a stretched 16:9 one.
+@@ -111,6 +117,10 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+     }
+     #[cfg(feature = "diagnostics")]
+     crate::hooks::start_dt_probe(loaded.base(), &prepared.original_hash);
++    #[cfg(feature = "diagnostics")]
++    if !loaded.info.is_dll() {
++        crate::hooks::start_bars_probe(loaded.base(), &prepared.original_hash);
++    }
+     tracing::info!(
+         base = format_args!("{:#x}", loaded.base()),
+         preferred = format_args!("{:#x}", loaded.info.image_base),
+-- 
+2.56.0
+
